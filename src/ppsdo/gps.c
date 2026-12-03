@@ -16,6 +16,8 @@
 
 #define SERIAL_IER_ERBFI 0x01 // received data available interrupt
 #define SERIAL_LSR_ERRORS 0x1E // overrun, parity, framing, break
+#define SERIAL_IIR_ID_MASK 0x0F
+#define SERIAL_IIR_RX_TIMEOUT 0x0C // character timeout
 
 // Most likely rates first. 9600 is the datasheet default, 115200 is seen on some revisions.
 static const uint32_t candidate_baudrates[] = { 9600, 115200 };
@@ -143,6 +145,10 @@ void gps_uart_irq_handler(void)
         uart_irq.idle_count = 0;
         return;
     }
+    // The UART can signal a character timeout while its RX FIFO is empty (seen as IIR 0xCC, LSR 0x60). Only reading
+    // RBR clears it, and the loop above reads RBR only when LSR has data, so the interrupt would stay asserted.
+    if ((iir & SERIAL_IIR_ID_MASK) == SERIAL_IIR_RX_TIMEOUT)
+        (void)IN_8(&GPS_UART->rbr);
     // Interrupts with nothing to receive. A few are harmless, a stream of them starves the main loop (host commands),
     // so the UART falls back to polling from gps_process().
     if (++uart_irq.idle_count < UART_IRQ_IDLE_LIMIT)
