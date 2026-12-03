@@ -52,6 +52,17 @@ static struct {
     uint32_t dropped;
 } messages;
 
+// Consecutive UART interrupts with nothing received after which the interrupt is disabled and the UART is polled
+#define UART_IRQ_IDLE_LIMIT 1000
+
+static struct {
+    volatile uint32_t idle_count; // consecutive interrupts that found nothing to receive
+    volatile bool polling; // set by the ISR: the interrupt is disabled, gps_process() polls the UART
+    bool reported;
+    // UART registers when the interrupt was disabled
+    uint8_t iir, ier, lcr, mcr, lsr, msr;
+} uart_irq;
+
 static gps_state_t gps;
 static nmea_framer_t framer;
 static uint32_t uart_clock;
@@ -92,12 +103,15 @@ static inline uint32_t ms_since(uint32_t phytime)
     return diff / (ticks_per_second / 1000);
 }
 
-void gps_uart_irq_handler(void)
+// Moves received bytes into rx, returns true if there was anything to do (data or a line error)
+static bool uart_drain_rx(void)
 {
+    bool handled = false;
     uint8_t lsr;
     // Reading LSR clears the error flags, reading RBR clears the data interrupt.
     while ((lsr = IN_8(&GPS_UART->lsr)) & (SERIAL_LSR_DR | SERIAL_LSR_ERRORS))
     {
+        handled = true;
         if (lsr & SERIAL_LSR_ERRORS)
             ++rx.line_errors;
         if (!(lsr & SERIAL_LSR_DR))
@@ -113,6 +127,34 @@ void gps_uart_irq_handler(void)
         rx.data[head & (RX_BUFFER_SIZE - 1)] = byte;
         rx.head = head + 1;
     }
+    return handled;
+}
+
+void gps_uart_irq_handler(void)
+{
+    // IIR (read at the FCR offset) says which source asserted the interrupt, reading it clears a THRE indication
+    const uint8_t iir = IN_8(&GPS_UART->fcr);
+    const bool handled = uart_drain_rx();
+    // Only the RX data interrupt is enabled, but clear the modem status source too, in case it's asserted
+    const uint8_t msr = IN_8(&GPS_UART->msr);
+
+    if (handled)
+    {
+        uart_irq.idle_count = 0;
+        return;
+    }
+    // Interrupts with nothing to receive. A few are harmless, a stream of them starves the main loop (host commands),
+    // so the UART falls back to polling from gps_process().
+    if (++uart_irq.idle_count < UART_IRQ_IDLE_LIMIT)
+        return;
+    NVIC_DisableIRQ(IRQ_UART);
+    uart_irq.iir = iir;
+    uart_irq.msr = msr;
+    uart_irq.ier = IN_8(&GPS_UART->ier);
+    uart_irq.lcr = IN_8(&GPS_UART->lcr);
+    uart_irq.mcr = IN_8(&GPS_UART->mcr);
+    uart_irq.lsr = IN_8(&GPS_UART->lsr);
+    uart_irq.polling = true;
 }
 
 static bool is_baudrate_achievable(uint32_t baudrate)
@@ -135,7 +177,8 @@ static void uart_set_baudrate(uint32_t baudrate)
     rx.tail = rx.head; // drop data received at the previous rate
     nmea_framer_reset(&framer);
     NVIC_ClearPendingIRQ(IRQ_UART);
-    NVIC_EnableIRQ(IRQ_UART);
+    if (!uart_irq.polling)
+        NVIC_EnableIRQ(IRQ_UART);
 }
 
 static void uart_write_sentence(const char *body, size_t length)
@@ -406,6 +449,23 @@ void gps_process(void)
 {
     if (gps.link == GPS_LINK_IDLE || gps.link == GPS_LINK_FAIL)
         return;
+
+    if (uart_irq.polling)
+    {
+        if (!uart_irq.reported)
+        {
+            uart_irq.reported = true;
+            log_err("GPS UART: interrupt without received data, polling instead. "
+                    "IIR %02x IER %02x LCR %02x MCR %02x LSR %02x MSR %02x" LOG_EOL,
+                (unsigned)uart_irq.iir,
+                (unsigned)uart_irq.ier,
+                (unsigned)uart_irq.lcr,
+                (unsigned)uart_irq.mcr,
+                (unsigned)uart_irq.lsr,
+                (unsigned)uart_irq.msr);
+        }
+        uart_drain_rx(); // the interrupt is disabled, nothing else writes rx.head
+    }
 
     if (baudrate_detection.start_pending)
     {
